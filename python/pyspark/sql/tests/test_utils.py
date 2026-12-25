@@ -1884,6 +1884,40 @@ class UtilsTestsMixin:
             assertSchemaEqual(s1, StructType([StructField("ts", TimestampNTZNanosType(7), True)]))
 
 
+class RowComparisonTests(unittest.TestCase):
+    def test_row_length_mismatch(self):
+        # SPARK-59513: extra Row fields must not be ignored.
+        for ordered in [False, True]:
+            with self.subTest(ordered=ordered):
+                with self.assertRaises(PySparkAssertionError) as error:
+                    assertDataFrameEqual([Row(x=1)], [Row(x=1, y=2)], checkRowOrder=ordered)
+                self.assertEqual(error.exception.getCondition(), "DIFFERENT_ROWS")
+                with self.assertRaises(PySparkAssertionError):
+                    assertDataFrameEqual([Row(x=1, y=2)], [Row(x=1)], checkRowOrder=ordered)
+
+    def test_nested_row_length_mismatch(self):
+        with self.assertRaises(PySparkAssertionError):
+            assertDataFrameEqual(
+                [Row(nested=Row(x=1))],
+                [Row(nested=Row(x=1, y=2))],
+            )
+        with self.assertRaises(PySparkAssertionError):
+            assertDataFrameEqual(
+                [Row(items=[Row(x=1)])],
+                [Row(items=[Row(x=1, y=2)])],
+            )
+        with self.assertRaises(PySparkAssertionError):
+            assertDataFrameEqual(
+                [Row(mapping={"k": Row(x=1)})],
+                [Row(mapping={"k": Row(x=1, y=2)})],
+            )
+
+    def test_equal_rows_including_empty(self):
+        assertDataFrameEqual([Row()], [Row()])
+        assertDataFrameEqual([Row(x=1, y=2)], [Row(x=1, y=2)])
+        assertDataFrameEqual([Row(nested=Row(x=1))], [Row(nested=Row(x=1))])
+
+
 class NonFiniteComparisonTests(unittest.TestCase):
     def test_unequal_special_values(self):
         nan, inf = float("nan"), float("inf")

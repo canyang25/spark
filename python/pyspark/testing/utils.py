@@ -1145,7 +1145,10 @@ def assertDataFrameEqual(
                     compare_vals(x, y) for x, y in zip(val1, val2)
                 )
             elif isinstance(val1, Row) and isinstance(val2, Row):
-                return all(compare_vals(x, y) for x, y in zip(val1, val2))
+                # SPARK-59513: zip() ignores trailing fields, so unequal Rows can compare equal.
+                return len(val1) == len(val2) and all(
+                    compare_vals(x, y) for x, y in zip(val1, val2)
+                )
             elif isinstance(val1, dict) and isinstance(val2, dict):
                 return (
                     len(val1) == len(val2)
