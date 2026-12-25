@@ -955,6 +955,57 @@ class FrameReindexingMixin:
         with self.assertRaises(NotImplementedError):
             psdf.sample(n=1)
 
+    def test_set_axis(self):
+        pdf = pd.DataFrame({"c0": [1, 2], "c1": [3, 4]})
+        psdf = ps.from_pandas(pdf)
+
+        self.assert_eq(psdf.set_axis(["a", "b"], axis=1), pdf.set_axis(["a", "b"], axis=1))
+        self.assert_eq(
+            psdf.set_axis(["a", "b"], axis="columns"),
+            pdf.set_axis(["a", "b"], axis="columns"),
+        )
+        self.assert_eq(psdf.set_axis(["x", "y"]), pdf.set_axis(["x", "y"]))
+        self.assert_eq(
+            psdf.set_axis(["x", "y"], axis="index"), pdf.set_axis(["x", "y"], axis="index")
+        )
+        self.assert_eq(psdf.columns.tolist(), pdf.columns.tolist())
+        self.assert_eq(psdf.index.tolist(), pdf.index.tolist())
+
+        named = pd.Index(["x", "y"], name="idx")
+        self.assert_eq(psdf.set_axis(named), pdf.set_axis(named))
+        named_cols = pd.Index(["a", "b"], name="cols")
+        self.assert_eq(
+            psdf.set_axis(named_cols, axis=1).columns.names,
+            pdf.set_axis(named_cols, axis=1).columns.names,
+        )
+
+        self.assert_eq(
+            psdf.set_axis(range(2), axis=1).columns.tolist(),
+            pdf.set_axis(range(2), axis=1).columns.tolist(),
+        )
+        self.assert_eq(
+            psdf.set_axis(["z", "z"]).index.tolist(), pdf.set_axis(["z", "z"]).index.tolist()
+        )
+
+        mcols = pd.MultiIndex.from_tuples([("a", "x"), ("b", "y")], names=["l0", "l1"])
+        self.assert_eq(psdf.set_axis(mcols, axis=1), pdf.set_axis(mcols, axis=1))
+        midx = pd.MultiIndex.from_tuples([("r", 1), ("r", 2)], names=["k0", "k1"])
+        self.assert_eq(psdf.set_axis(midx), pdf.set_axis(midx))
+
+        empty = pd.DataFrame({"a": []})
+        self.assert_eq(ps.from_pandas(empty).set_axis([], axis=0), empty.set_axis([], axis=0))
+
+        with self.assertRaisesRegex(ValueError, "Length mismatch"):
+            psdf.set_axis(["only"], axis=1)
+        with self.assertRaisesRegex(ValueError, "Length mismatch"):
+            psdf.set_axis(["only"], axis=0)
+        with self.assertRaisesRegex(ValueError, "No axis named"):
+            psdf.set_axis(["a", "b"], axis=2)
+        with self.assertRaisesRegex(ValueError, "No axis named"):
+            psdf.set_axis(["x", "y"], axis=None)
+        with self.assertRaises(TypeError):
+            psdf.set_axis(None, axis=1)
+
 
 class FrameReidexingTests(
     FrameReindexingMixin,

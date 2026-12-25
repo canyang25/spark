@@ -150,6 +150,7 @@ from pyspark.sql.types import (
     DataType,
     DecimalType,
     DoubleType,
+    LongType,
     NullType,
     NumericType,
     Row,
@@ -12546,6 +12547,154 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             return None
         else:
             return DataFrame(internal)
+
+    def set_axis(self, labels: Any, *, axis: Axis = 0, copy: Optional[bool] = None) -> "DataFrame":
+        """
+        Assign desired index to given axis.
+
+        Indexes for column or row labels can be changed by assigning a list-like
+        or Index.
+
+        Parameters
+        ----------
+        labels : list-like, Index
+            The values for the new index.
+        axis : {0 or 'index', 1 or 'columns'}, default 0
+            The axis to update. The value 0 identifies the rows.
+        copy : bool, default None
+            This keyword is ignored. A new DataFrame is always returned.
+
+        Returns
+        -------
+        DataFrame
+            A new DataFrame with the updated axis labels.
+
+        See Also
+        --------
+        DataFrame.rename_axis : Alter the name of the index or columns.
+
+        Notes
+        -----
+        When ``axis=0``, the current implementation assigns labels by row
+        position with a Spark Window and no partition specification. This can
+        move all data into a single partition.
+
+        Examples
+        --------
+        >>> df = ps.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]})
+
+        Change the row labels.
+
+        >>> df.set_axis(['a', 'b', 'c'], axis='index')  # doctest: +NORMALIZE_WHITESPACE
+           A  B
+        a  1  4
+        b  2  5
+        c  3  6
+
+        Change the column labels.
+
+        >>> df.set_axis(['I', 'II'], axis='columns')  # doctest: +NORMALIZE_WHITESPACE
+           I  II
+        0  1   4
+        1  2   5
+        2  3   6
+        """
+        if copy is not None:
+            validate_bool_kwarg(copy, "copy")
+        if axis is None:
+            raise ValueError("No axis named None")
+        axis = validate_axis(axis)
+
+        if isinstance(labels, pd.Index):
+            new_axis = labels
+        else:
+            new_axis = pd.Index(labels)
+
+        if axis == 1:
+            expected = len(self._internal.column_labels)
+            if len(new_axis) != expected:
+                raise ValueError(
+                    "Length mismatch: Expected axis has {} elements, "
+                    "new values have {} elements".format(expected, len(new_axis))
+                )
+            if isinstance(new_axis, pd.MultiIndex):
+                column_labels = new_axis.tolist()
+            else:
+                column_labels = [(col,) for col in new_axis]
+            column_label_names = [
+                name if name is None or is_name_like_tuple(name) else (name,)
+                for name in new_axis.names
+            ]
+            pssers = [
+                self._psser_for(label).rename(name)
+                for label, name in zip(self._internal.column_labels, column_labels)
+            ]
+            return DataFrame(
+                self._internal.with_new_columns(
+                    pssers, column_labels=column_labels, column_label_names=column_label_names
+                )
+            )
+
+        internal = self._internal.resolved_copy
+        sdf = internal.spark_frame
+        expected = sdf.count()
+        if len(new_axis) != expected:
+            raise ValueError(
+                "Length mismatch: Expected axis has {} elements, "
+                "new values have {} elements".format(expected, len(new_axis))
+            )
+
+        pos_col = verify_temp_column_name(sdf, "__set_axis_position__")
+        sdf = sdf.withColumn(
+            pos_col,
+            F.row_number().over(Window.orderBy(NATURAL_ORDER_COLUMN_NAME)) - 1,
+        )
+
+        label_pdf = pd.DataFrame(index=new_axis)
+        (
+            label_pdf,
+            index_columns,
+            index_fields,
+            _,
+            _,
+        ) = InternalFrame.prepare_pandas_frame(label_pdf)
+        new_index_columns = []
+        renamed_fields = []
+        rename_map = {}
+        for i, (col, field) in enumerate(zip(index_columns, index_fields)):
+            tmp_name = verify_temp_column_name(sdf, "__set_axis_level_{}__".format(i))
+            new_index_columns.append(tmp_name)
+            rename_map[col] = tmp_name
+            renamed_fields.append(field.copy(name=tmp_name))
+        label_pdf = label_pdf.rename(columns=rename_map)
+        label_pdf.insert(0, pos_col, range(len(label_pdf)))
+
+        schema = StructType(
+            [StructField(pos_col, LongType(), False)]
+            + [field.struct_field for field in renamed_fields]
+        )
+        label_sdf = default_session().createDataFrame(
+            label_pdf[[pos_col] + new_index_columns], schema=schema
+        )
+        joined = sdf.join(label_sdf, on=pos_col, how="inner").drop(pos_col)
+
+        index_names = [
+            name if name is None or isinstance(name, tuple) else (name,) for name in new_axis.names
+        ]
+        return DataFrame(
+            InternalFrame(
+                spark_frame=joined,
+                index_spark_columns=[scol_for(joined, name) for name in new_index_columns],
+                index_names=index_names,
+                index_fields=renamed_fields,
+                column_labels=internal.column_labels,
+                data_spark_columns=[
+                    scol_for(joined, name) for name in internal.data_spark_column_names
+                ],
+                data_fields=internal.data_fields,
+                column_label_names=internal.column_label_names,
+            )
+        )
 
     def keys(self) -> pd.Index:
         """
