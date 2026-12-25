@@ -58,6 +58,8 @@ import pandas as pd
 from pandas.api.types import (
     is_bool_dtype,
     is_dict_like,
+    is_float_dtype,
+    is_integer_dtype,
     is_list_like,
     is_scalar,
 )
@@ -1013,10 +1015,34 @@ class DataFrame(Frame, Generic[T]):
         return self._map_series_op("rmod", other)
 
     def __floordiv__(self, other: Any) -> "DataFrame":
-        return self._map_series_op("floordiv", other)
+        return self._upcast_integer_floordiv(self._map_series_op("floordiv", other))
 
     def __rfloordiv__(self, other: Any) -> "DataFrame":
-        return self._map_series_op("rfloordiv", other)
+        return self._upcast_integer_floordiv(self._map_series_op("rfloordiv", other))
+
+    def _upcast_integer_floordiv(self, result: "DataFrame") -> "DataFrame":
+        """Upcast integer columns when pandas floor-divides the whole frame as float.
+
+        pandas keeps a column-wise integer result, but `DataFrame.floordiv` and
+        `DataFrame.rfloordiv` convert every integer column to float64 when any
+        integer column produces a non-integer quotient, such as a zero divisor.
+        """
+        upcast = False
+        integer_labels = []
+        for label in result._internal.column_labels:
+            result_dtype = result._psser_for(label).dtype
+            if is_integer_dtype(result_dtype):
+                integer_labels.append(label)
+            if label not in self._internal.column_labels:
+                continue
+            source_dtype = self._psser_for(label).dtype
+            if is_integer_dtype(source_dtype) and is_float_dtype(result_dtype):
+                upcast = True
+        if not upcast or not integer_labels:
+            return result
+        for label in integer_labels:
+            result[label] = result[label].astype("float64")
+        return result
 
     def __abs__(self) -> "DataFrame":
         return self._apply_series_op(lambda psser: abs(psser))

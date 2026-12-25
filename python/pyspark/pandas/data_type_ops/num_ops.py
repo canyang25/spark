@@ -80,6 +80,52 @@ def _non_fractional_astype(
         return _as_other_type(index_ops, dtype, spark_type)
 
 
+def _is_numpy_integer_floordiv_operand(value: Any) -> bool:
+    """Return True when value is a NumPy integer or bool operand, not an extension dtype."""
+    if isinstance(value, IndexOpsMixin):
+        if handle_dtype_as_extension_dtype(value.dtype):
+            return False
+        return is_integer_dtype(value.dtype) or is_bool_dtype(value.dtype)
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    return isinstance(value, (int, np.integer))
+
+
+def _restore_numpy_integer_floordiv(
+    result: SeriesOrIndex, left: IndexOpsLike, right: Any, reverse: bool = False
+) -> SeriesOrIndex:
+    """Keep integer floor division on a NumPy integer dtype when pandas would.
+
+    `_floor_divide_func` returns double so a zero divisor or a missing value can
+    become inf or nan. pandas keeps a NumPy integer dtype when every quotient is
+    a finite integer, which integer ufuncs such as `np.gcd` require.
+    """
+    if not (
+        is_integer_dtype(left.dtype)
+        and not handle_dtype_as_extension_dtype(left.dtype)
+        and _is_numpy_integer_floordiv_operand(right)
+    ):
+        return result
+
+    if isinstance(right, IndexOpsMixin):
+        right_sample: Any = pd.Series([1], dtype=right.dtype)
+    else:
+        right_sample = right
+    left_sample = pd.Series([1], dtype=left.dtype)
+    if reverse:
+        dtype = (right_sample // left_sample).dtype
+    else:
+        dtype = (left_sample // right_sample).dtype
+    if not is_integer_dtype(dtype) or handle_dtype_as_extension_dtype(dtype):
+        return result
+
+    scol = result.spark.column.cast("double")
+    bad = scol.isNull() | F.isnan(scol) | scol.isin(float("inf"), float("-inf"))
+    if result._internal.spark_frame.select(bad.alias("__bad")).filter("__bad").limit(1).count() > 0:
+        return result
+    return result.astype(dtype)
+
+
 def _cast_back_float(
     expr: PySparkColumn, left_dtype: Union[str, type, Dtype], right: Any
 ) -> PySparkColumn:
@@ -382,8 +428,10 @@ class IntegralOps(NumericOps):
         def floordiv(left: PySparkColumn, right: Any) -> PySparkColumn:
             return _floor_divide_func(left, F.lit(right))
 
+        original_right = right
         right = transform_boolean_operand_to_numeric(right, spark_type=left.spark.data_type)
-        return numpy_column_op(floordiv)(left, right)
+        result = numpy_column_op(floordiv)(left, right)
+        return _restore_numpy_integer_floordiv(result, left, original_right)
 
     def rtruediv(self, left: IndexOpsLike, right: Any) -> SeriesOrIndex:
         _sanitize_list_like(right)
@@ -406,8 +454,10 @@ class IntegralOps(NumericOps):
         def rfloordiv(left: PySparkColumn, right: Any) -> PySparkColumn:
             return _floor_divide_func(F.lit(right), left)
 
+        original_right = right
         right = transform_boolean_operand_to_numeric(right, spark_type=left.spark.data_type)
-        return numpy_column_op(rfloordiv)(left, right)
+        result = numpy_column_op(rfloordiv)(left, right)
+        return _restore_numpy_integer_floordiv(result, left, original_right, reverse=True)
 
     def invert(self, operand: IndexOpsLike) -> IndexOpsLike:
         return operand._with_new_scol(
