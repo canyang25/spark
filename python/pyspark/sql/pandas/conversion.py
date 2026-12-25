@@ -43,6 +43,7 @@ from pyspark.sql.types import (
     ArrayType,
     DataType,
     FileType,
+    IntegralType,
     MapType,
     StringType,
     StructType,
@@ -253,7 +254,12 @@ def _convert_arrow_table_to_pandas(
     # Pandas DataFrame created from PyArrow uses datetime64[ns] for date type
     # values, but we should use datetime.date to match the behavior with when
     # Arrow optimization is disabled.
-    pandas_options = {"coerce_temporal_nanoseconds": True}
+    pandas_options = {
+        "coerce_temporal_nanoseconds": True,
+        # SPARK-58487: keep nullable integers as Python ints instead of float64,
+        # which cannot represent BIGINT values with magnitude >= 2^53.
+        "integer_object_nulls": True,
+    }
     if date_as_object:
         pandas_options["date_as_object"] = True
 
@@ -301,6 +307,7 @@ def _convert_arrow_table_to_pandas(
                     timezone=timezone,
                     struct_in_pandas=struct_handling_mode,
                     error_on_duplicated_field_names=error_on_duplicated_field_names,
+                    integer_object_nulls=True,
                 )(series)
                 for series, field in zip(column_data, schema.fields)
             ),
@@ -446,9 +453,14 @@ class PandasConversionMixin:
         if len(pdf.columns) > 0:
             timezone = sessionLocalTimeZone
             struct_in_pandas = pandasStructHandlingMode
-
-            return pd.concat(
-                [
+            converted = []
+            for index, field in enumerate(self.schema.fields):
+                pser = pdf.iloc[:, index]
+                # SPARK-58487: from_records upcasts nullable integers to float64,
+                # which cannot represent BIGINT values with magnitude >= 2^53.
+                if isinstance(field.dataType, IntegralType) and field.nullable:
+                    pser = pd.Series([row[index] for row in rows], dtype=object, name=pser.name)
+                converted.append(
                     _create_converter_to_pandas(
                         field.dataType,
                         field.nullable,
@@ -458,11 +470,10 @@ class PandasConversionMixin:
                         ),
                         error_on_duplicated_field_names=False,
                         timestamp_utc_localized=False,
+                        integer_object_nulls=True,
                     )(pser)
-                    for (_, pser), field in zip(pdf.items(), self.schema.fields)
-                ],
-                axis="columns",
-            )
+                )
+            return pd.concat(converted, axis="columns")
         else:
             return pdf
 

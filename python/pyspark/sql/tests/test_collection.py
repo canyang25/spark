@@ -26,6 +26,7 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     FloatType,
     IntegerType,
+    LongType,
     Row,
     StringType,
     StructField,
@@ -172,12 +173,13 @@ class DataFrameCollectionTestsMixin:
         data = [(1, "foo", 16777220), (None, "bar", None)]
         df = self.spark.createDataFrame(data, schema)
         types = df.toPandas().dtypes
-        self.assertEqual(types.iloc[0], np.float64)  # doesn't convert to np.int32 due to NaN value.
+        # SPARK-58487: nullable integers use pandas extension dtypes so values stay exact.
+        self.assertEqual(types.iloc[0], pd.Int32Dtype())
         if LooseVersion(pd.__version__) < "3.0.0":
             self.assertEqual(types.iloc[1], object)
         else:
             self.assertEqual(types.iloc[1], pd.StringDtype(na_value=np.nan))
-        self.assertEqual(types.iloc[2], np.float64)
+        self.assertEqual(types.iloc[2], pd.Int32Dtype())
 
     @unittest.skipIf(not have_pandas, pandas_requirement_message)
     def test_to_pandas_from_empty_dataframe(self):
@@ -240,10 +242,10 @@ class DataFrameCollectionTestsMixin:
             """
         pdf = self.spark.sql(sql).toPandas()
         types = pdf.dtypes
-        self.assertEqual(types.iloc[0], np.float64)
-        self.assertEqual(types.iloc[1], np.float64)
-        self.assertEqual(types.iloc[2], np.float64)
-        self.assertEqual(types.iloc[3], np.float64)
+        self.assertEqual(types.iloc[0], pd.Int8Dtype())
+        self.assertEqual(types.iloc[1], pd.Int16Dtype())
+        self.assertEqual(types.iloc[2], pd.Int32Dtype())
+        self.assertEqual(types.iloc[3], pd.Int64Dtype())
         self.assertEqual(types.iloc[4], np.float32)
         self.assertEqual(types.iloc[5], np.float64)
         self.assertEqual(types.iloc[6], object)
@@ -287,6 +289,19 @@ class DataFrameCollectionTestsMixin:
         pdf_with_some_nulls = self.spark.sql(sql).toPandas()
         pdf_with_only_nulls = self.spark.sql(sql).filter("tinyint is null").toPandas()
         self.assertTrue(np.all(pdf_with_only_nulls.dtypes == pdf_with_some_nulls.dtypes))
+
+    @unittest.skipIf(not have_pandas, pandas_requirement_message)
+    def test_to_pandas_preserves_large_nullable_bigint(self):
+        # SPARK-58487: a NULL in the same batch must not round BIGINT values >= 2^53.
+        big = 9007199254740993  # 2**53 + 1
+        schema = StructType([StructField("v", LongType())])
+        df = self.spark.createDataFrame([(big,), (None,)], schema=schema)
+        for arrow_enabled in [True, False]:
+            with self.subTest(arrow_enabled=arrow_enabled):
+                with self.sql_conf({"spark.sql.execution.arrow.pyspark.enabled": arrow_enabled}):
+                    pdf = df.toPandas()
+                    self.assertEqual(int(pdf["v"].iloc[0]), big)
+                    self.assertTrue(pdf["v"].isnull().iloc[1])
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow,
