@@ -126,12 +126,11 @@ class NumMulDivTestsMixin:
         psser = ps.from_pandas(pser)
         self.assert_eq(pser // 0.1, psser // 0.1)
 
-        # An integral operand above 2**53 loses its low bits when divided as double. pandas
-        # returns int64 here, which Spark's division cannot, so compare the values.
+        # An integral operand above 2**53 must keep its low bits and its integer dtype.
         pser = pd.Series([9007199254740993, -9007199254740993])
         psser = ps.from_pandas(pser)
-        self.assert_eq((pser // 2).astype(float), psser // 2)
-        self.assert_eq((pser // 3).astype(float), psser // 3)
+        self.assert_eq(pser // 2, psser // 2)
+        self.assert_eq(pser // 3, psser // 3)
 
         # An infinite divisor leaves a quotient of 0 or -1, and an infinite dividend has no
         # finite floor, which pandas reports as nan.
@@ -167,7 +166,34 @@ class NumMulDivTestsMixin:
     def test_floordiv_integer_overflow(self):
         pser = pd.Series([-(2**63)])
         psser = ps.from_pandas(pser)
-        self.assert_eq((pser // -1).astype(float), psser // -1)
+        self.assert_eq(pser // -1, psser // -1)
+
+    def test_floordiv_keeps_integer_dtype(self):
+        # SPARK-60654: integer floor division must stay integer so a later
+        # integer ufunc such as np.gcd can use the result.
+        pdf = pd.DataFrame({"c0": [1]}, dtype="int32")
+        psdf = ps.from_pandas(pdf)
+        expected = pdf["c0"] // pdf["c0"]
+        result = psdf["c0"] // psdf["c0"]
+        self.assert_eq(expected, result)
+        self.assertEqual(result.dtype, expected.dtype)
+        np.testing.assert_array_equal(
+            np.gcd(pdf["c0"].to_numpy(), expected.to_numpy()),
+            np.gcd(psdf["c0"].to_numpy(), result.to_numpy()),
+        )
+
+        for dtype in [np.int8, np.int16, np.int32, np.int64]:
+            pser = pd.Series([7, -8, 9], dtype=dtype)
+            psser = ps.from_pandas(pser)
+            self.assert_eq(pser // pser, psser // psser)
+            self.assert_eq(pser // 2, psser // 2)
+            self.assert_eq(2 // pser, 2 // psser)
+            self.assertEqual((psser // 2).dtype, (pser // 2).dtype)
+
+        # A zero divisor still upcasts, matching pandas.
+        pser = pd.Series([1, -1], dtype=np.int32)
+        psser = ps.from_pandas(pser)
+        self.assert_eq(pser // 0, psser // 0)
 
     def test_mod(self):
         pdf, psdf = self.pdf, self.psdf

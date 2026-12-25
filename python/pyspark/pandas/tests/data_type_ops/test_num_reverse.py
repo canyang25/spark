@@ -98,8 +98,13 @@ class ReverseTestsMixin:
             # self.assert_eq(5 // pser, 5 // psser)
             # self.assert_eq(0.1 // pser, 0.1 // psser)
             self.assertRaises(TypeError, lambda: "x" // psser)
-            self.assert_eq((True // pser).astype(float), True // psser)
-            self.assert_eq((False // pser).astype(float), False // psser)
+            if pd.api.types.is_integer_dtype(pser.dtype):
+                self.assert_eq(True // pser, True // psser)
+                self.assert_eq(False // pser, False // psser)
+            else:
+                # Spark still widens some float32 reverse quotients to float64.
+                self.assert_eq((True // pser).astype(float), True // psser)
+                self.assert_eq((False // pser).astype(float), False // psser)
             self.assertRaises(TypeError, lambda: datetime.date(1994, 1, 1) // psser)
             self.assertRaises(TypeError, lambda: datetime.datetime(1994, 1, 1) // psser)
 
@@ -109,11 +114,10 @@ class ReverseTestsMixin:
         psser = ps.from_pandas(pser)
         self.assert_eq(1.0 // pser, 1.0 // psser)
 
-        # An integral operand above 2**53 loses its low bits when divided as double. pandas
-        # returns int64 here, which Spark's division cannot, so compare the values.
+        # An integral operand above 2**53 must keep its low bits and its integer dtype.
         pser = pd.Series([2, -2])
         psser = ps.from_pandas(pser)
-        self.assert_eq((9007199254740993 // pser).astype(float), 9007199254740993 // psser)
+        self.assert_eq(9007199254740993 // pser, 9007199254740993 // psser)
 
         # A zero dividend and a zero divisor, which pandas reports as nan.
         pser = pd.Series([0, 2])

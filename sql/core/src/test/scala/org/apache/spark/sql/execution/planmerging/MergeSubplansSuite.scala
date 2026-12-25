@@ -19,9 +19,11 @@ package org.apache.spark.sql.execution.planmerging
 
 import java.util.OptionalLong
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Not, Or, ScalarSubquery, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -31,12 +33,12 @@ import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier, Supp
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, SortDirection => V2SortDirection, SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, Statistics => V2Statistics, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsReportOrdering, SupportsReportPartitioning, SupportsReportStatistics}
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsReportOrdering, SupportsReportPartitioning, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning => V2KeyGroupedPartitioning, Partitioning => V2Partitioning, UnknownPartitioning => V2UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
-import org.apache.spark.sql.types.{DataType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class MergeSubplansSuite extends PlanTest {
@@ -427,6 +429,59 @@ class MergeSubplansSuite extends PlanTest {
     val originalQuery = testRelation.select(
       subquery1,
       subquery2)
+
+    comparePlans(Optimize.execute(originalQuery.analyze), originalQuery.analyze)
+  }
+
+  test("SPARK-61818: Merge subqueries with existence joins that differ below the join") {
+    // `RewritePredicateSubquery` creates a fresh `exists` attribute for every existence join.
+    val exists1 = AttributeReference("exists", BooleanType, nullable = false)()
+    val exists2 = AttributeReference("exists", BooleanType, nullable = false)()
+    val subquery1 = ScalarSubquery(
+      testRelation.select($"a", $"b")
+        .join(testRelation2, ExistenceJoin(exists1), Some($"a" === $"d"))
+        .where($"b" > 1 || exists1)
+        .groupBy()(max($"b").as("max_b")))
+    val subquery2 = ScalarSubquery(
+      testRelation.select($"a", $"b", $"c")
+        .join(testRelation2, ExistenceJoin(exists2), Some($"a" === $"d"))
+        .where($"b" > 1 || exists2)
+        .groupBy()(count($"c").as("count_c")))
+    val originalQuery = testRelation.select(subquery1, subquery2)
+
+    val mergedSubquery = testRelation.select($"a", $"b", $"c")
+      .join(testRelation2, ExistenceJoin(exists2), Some($"a" === $"d"))
+      .where($"b" > 1 || exists2)
+      .groupBy()(max($"b").as("max_b"), count($"c").as("count_c"))
+      .select(CreateNamedStruct(Seq(
+        Literal("max_b"), $"max_b",
+        Literal("count_c"), $"count_c"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation
+        .select(
+          extractorExpression(0, analyzedMergedSubquery.output, 0),
+          extractorExpression(0, analyzedMergedSubquery.output, 1)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+  }
+
+  test("SPARK-61818: Do not merge subqueries with existence joins with different conditions") {
+    val exists1 = AttributeReference("exists", BooleanType, nullable = false)()
+    val exists2 = AttributeReference("exists", BooleanType, nullable = false)()
+    val subquery1 = ScalarSubquery(
+      testRelation.select($"a", $"b")
+        .join(testRelation2, ExistenceJoin(exists1), Some($"a" === $"d"))
+        .where($"b" > 1 || exists1)
+        .groupBy()(max($"b").as("max_b")))
+    val subquery2 = ScalarSubquery(
+      testRelation.select($"a", $"b", $"c")
+        .join(testRelation2, ExistenceJoin(exists2), Some($"a" === $"e"))
+        .where($"b" > 1 || exists2)
+        .groupBy()(count($"c").as("count_c")))
+    val originalQuery = testRelation.select(subquery1, subquery2)
 
     comparePlans(Optimize.execute(originalQuery.analyze), originalQuery.analyze)
   }
@@ -1727,6 +1782,156 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
+  test("SPARK-60304: `(np, cp: Filter)` dropping a tagged cp Filter keeps the cpFilter " +
+      "from below it") {
+    // Round 1+2: sq1 and sq2 share the inner `a > 0` Filter, so it stays a plain Filter, and their
+    // outer Filters merge via `(Filter, Filter)` first-time into a tagged Filter (condition
+    // `OR(pf_0=fb, pf_1=fa)`). cp's aggregates are `[sum(a) FILTER pf_1, max(a) FILTER pf_0]`,
+    // and only the plain Filter below restricts them to `a > 0`.
+    // Round 3: sq3 has no Filter, so `(np, cp: Filter)` with cp tagged fires. Its recursion turns
+    // the plain Filter into `pf_2 = (a > 0)` as cpFilter. `pf_0` and `pf_1` alias attributes, so
+    // the Project does not wrap them with `pf_2`, and cp's aggregates have to get `pf_2` as a
+    // FILTER. Otherwise `sum(a) FILTER pf_1` also sums the rows where `a <= 0`.
+    val relation = LocalRelation($"a".int, $"fa".boolean, $"fb".boolean)
+    val subquery1 = ScalarSubquery(
+      relation.where($"a" > 0).where($"fa").groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      relation.where($"a" > 0).where($"fb").groupBy()(max($"a").as("max_a")))
+    val subquery3 = ScalarSubquery(relation.groupBy()(count($"a").as("count_a")))
+    val originalQuery = relation.select(subquery1, subquery2, subquery3)
+
+    val f0Alias = Alias($"fb", "propagatedFilter_0")()
+    val f0 = f0Alias.toAttribute
+    val f1Alias = Alias($"fa", "propagatedFilter_1")()
+    val f1 = f1Alias.toAttribute
+    val f2Alias = Alias($"a" > 0, "propagatedFilter_2")()
+    val f2 = f2Alias.toAttribute
+    val mergedSubquery = relation
+      .select(relation.output :+ f2Alias: _*)
+      .select(relation.output ++ Seq(f0Alias, f1Alias, f2): _*)
+      .groupBy()(
+        sum($"a", Some(And(f2, f1))).as("sum_a"),
+        max($"a", Some(And(f2, f0))).as("max_a"),
+        count($"a").as("count_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a",
+        Literal("count_a"), $"count_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      relation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1),
+        extractorExpression(0, analyzedMergedSubquery.output, 2)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+    }
+  }
+
+  test("SPARK-60304: tagged `(Filter, Filter)` keeps the cpFilter from below it") {
+    // Round 1+2: sq1 and sq2 share the inner `c = 'x'` Filter, so it stays a plain Filter, and
+    // their outer Filters merge via `(Filter, Filter)` first-time into a tagged Filter (condition
+    // `OR(pf_0=(b>2), pf_1=(a>1))`). Only the plain Filter below restricts cp's aggregates to
+    // `c = 'x'`.
+    // Round 3: sq3 has no `c = 'x'` Filter, so the recursion below the tagged `(Filter, Filter)`
+    // turns the plain Filter into `pf_2 = (c = 'x')` as cpFilter. The Project wraps `pf_1` with
+    // `pf_2`, but not `pf_0`, because sq3 computes `b > 2` too. So cp's aggregates have to get
+    // `pf_2` as a FILTER. Otherwise `max(a) FILTER pf_0` also reads the rows where `c != 'x'`.
+    val subquery1 = ScalarSubquery(
+      testRelation.where($"c" === "x").where($"a" > 1).groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      testRelation.where($"c" === "x").where($"b" > 2).groupBy()(max($"a").as("max_a")))
+    val subquery3 = ScalarSubquery(
+      testRelation
+        .select($"a", $"b", ($"b" > 2).as("flag"))
+        .where($"a" < 0)
+        .groupBy()(min($"a").as("min_a")))
+    val originalQuery = testRelation.select(subquery1, subquery2, subquery3)
+
+    val f0Alias = Alias($"b" > 2, "propagatedFilter_0")()
+    val f0 = f0Alias.toAttribute
+    val f2Alias = Alias($"c" === "x", "propagatedFilter_2")()
+    val f2 = f2Alias.toAttribute
+    val f1Alias = Alias(If(f2, $"a" > 1, Literal(null, BooleanType)), "propagatedFilter_1")()
+    val f1 = f1Alias.toAttribute
+    val f3Alias = Alias($"a" < 0, "propagatedFilter_3")()
+    val f3 = f3Alias.toAttribute
+    val mergedSubquery = testRelation
+      .select(testRelation.output :+ f2Alias: _*)
+      .select(testRelation.output ++ Seq(f0Alias, f1Alias, f2, f3Alias): _*)
+      .where(Or(Or(f0, f1), f3))
+      .groupBy()(
+        sum($"a", Some(And(f2, f1))).as("sum_a"),
+        max($"a", Some(And(f2, f0))).as("max_a"),
+        min($"a", Some(f3)).as("min_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a",
+        Literal("min_a"), $"min_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1),
+        extractorExpression(0, analyzedMergedSubquery.output, 2)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+    }
+  }
+
+  test("SPARK-60304: tagged `(Filter, Filter)` reuse keeps the cpFilter from below it") {
+    // Like the test above, but sq3 filters on `b > 2`, which it also computes, so the Project
+    // leaves `pf_0` unwrapped and sq3 reuses it. A plain `pf_0` is right for sq3, which has no
+    // `c = 'x'` Filter, but cp's aggregates still have to get `pf_2` as a FILTER.
+    val subquery1 = ScalarSubquery(
+      testRelation.where($"c" === "x").where($"a" > 1).groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      testRelation.where($"c" === "x").where($"b" > 2).groupBy()(max($"a").as("max_a")))
+    val subquery3 = ScalarSubquery(
+      testRelation
+        .select($"a", $"b", ($"b" > 2).as("flag"))
+        .where($"b" > 2)
+        .groupBy()(min($"a").as("min_a")))
+    val originalQuery = testRelation.select(subquery1, subquery2, subquery3)
+
+    val f0Alias = Alias($"b" > 2, "propagatedFilter_0")()
+    val f0 = f0Alias.toAttribute
+    val f2Alias = Alias($"c" === "x", "propagatedFilter_2")()
+    val f2 = f2Alias.toAttribute
+    val f1Alias = Alias(If(f2, $"a" > 1, Literal(null, BooleanType)), "propagatedFilter_1")()
+    val f1 = f1Alias.toAttribute
+    val mergedSubquery = testRelation
+      .select(testRelation.output :+ f2Alias: _*)
+      .select(testRelation.output ++ Seq(f0Alias, f1Alias, f2): _*)
+      .where(Or(f0, f1))
+      .groupBy()(
+        sum($"a", Some(And(f2, f1))).as("sum_a"),
+        max($"a", Some(And(f2, f0))).as("max_a"),
+        min($"a", Some(f0)).as("min_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a",
+        Literal("min_a"), $"min_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1),
+        extractorExpression(0, analyzedMergedSubquery.output, 2)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+    }
+  }
+
   test("SPARK-40193: Merge non-grouping subqueries where one aggregate already carries a " +
       "FILTER clause") {
     val subquery1 = ScalarSubquery(testRelation.groupBy()(max($"a").as("max_a")))
@@ -1863,10 +2068,7 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
-  test("SPARK-56677: Do not merge subqueries when both join children have independent filters") {
-    // np has filters on BOTH left and right join children simultaneously. The guard in the
-    // Join case prevents this merge because combining two independent filter attributes would
-    // require ANDing them into a new alias, which is not yet supported.
+  test("SPARK-59897: Merge subqueries when both join children have independent filters") {
     val subquery1 = ScalarSubquery(
       testRelation.join(testRelation2, Inner, Some($"a" === $"d"))
         .groupBy()(sum($"a").as("sum_a")))
@@ -1875,8 +2077,136 @@ class MergeSubplansSuite extends PlanTest {
         .groupBy()(max($"a").as("max_a")))
     val originalQuery = testRelation.select(subquery1, subquery2)
 
+    val leftFilterAlias = Alias($"a" > 1, "propagatedFilter_0")()
+    val leftFilter = leftFilterAlias.toAttribute
+    val rightFilterAlias = Alias($"d" > 1, "propagatedFilter_1")()
+    val rightFilter = rightFilterAlias.toAttribute
+    val joined = testRelation
+      .select(testRelation.output ++ Seq(leftFilterAlias): _*)
+      .join(
+        testRelation2.select(testRelation2.output ++ Seq(rightFilterAlias): _*),
+        Inner,
+        Some($"a" === $"d"))
+    val combinedFilterAlias =
+      Alias(And(leftFilter, rightFilter), "propagatedFilter_2")()
+    val combinedFilter = combinedFilterAlias.toAttribute
+    val mergedSubquery = joined
+      .select(joined.output ++ Seq(combinedFilterAlias): _*)
+      .groupBy()(
+        sum($"a").as("sum_a"),
+        max($"a", Some(combinedFilter)).as("max_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
     withSQLConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED.key -> "true") {
-      comparePlans(Optimize.execute(originalQuery.analyze), originalQuery.analyze)
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+    }
+  }
+
+  test("SPARK-59897: Merge cached subquery with filters on both join children") {
+    val subquery1 = ScalarSubquery(
+      testRelation.where($"a" > 1).join(testRelation2.where($"d" > 1), Inner,
+        Some($"a" === $"d"))
+        .groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      testRelation.join(testRelation2, Inner, Some($"a" === $"d"))
+        .groupBy()(max($"a").as("max_a")))
+    val originalQuery = testRelation.select(subquery1, subquery2)
+
+    val leftFilterAlias = Alias($"a" > 1, "propagatedFilter_0")()
+    val leftFilter = leftFilterAlias.toAttribute
+    val rightFilterAlias = Alias($"d" > 1, "propagatedFilter_1")()
+    val rightFilter = rightFilterAlias.toAttribute
+    val joined = testRelation
+      .select(testRelation.output ++ Seq(leftFilterAlias): _*)
+      .join(
+        testRelation2.select(testRelation2.output ++ Seq(rightFilterAlias): _*),
+        Inner,
+        Some($"a" === $"d"))
+    val combinedFilterAlias =
+      Alias(And(leftFilter, rightFilter), "propagatedFilter_2")()
+    val combinedFilter = combinedFilterAlias.toAttribute
+    val mergedSubquery = joined
+      .select(joined.output ++ Seq(combinedFilterAlias): _*)
+      .groupBy()(
+        sum($"a", Some(combinedFilter)).as("sum_a"),
+        max($"a").as("max_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
+    }
+  }
+
+  test("SPARK-59897: Merge symmetric filters from both join children") {
+    val subquery1 = ScalarSubquery(
+      testRelation.where($"a" > 1).join(testRelation2.where($"d" > 1), Inner,
+        Some($"a" === $"d"))
+        .groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      testRelation.where($"a" < 5).join(testRelation2.where($"d" < 5), Inner,
+        Some($"a" === $"d"))
+        .groupBy()(max($"a").as("max_a")))
+    val originalQuery = testRelation.select(subquery1, subquery2)
+
+    val leftNPAlias = Alias($"a" < 5, "propagatedFilter_0")()
+    val leftNPFilter = leftNPAlias.toAttribute
+    val leftCPAlias = Alias($"a" > 1, "propagatedFilter_1")()
+    val leftCPFilter = leftCPAlias.toAttribute
+    val left = testRelation
+      .select(testRelation.output ++ Seq(leftNPAlias, leftCPAlias): _*)
+      .where(Or(leftNPFilter, leftCPFilter))
+    val rightNPAlias = Alias($"d" < 5, "propagatedFilter_2")()
+    val rightNPFilter = rightNPAlias.toAttribute
+    val rightCPAlias = Alias($"d" > 1, "propagatedFilter_3")()
+    val rightCPFilter = rightCPAlias.toAttribute
+    val right = testRelation2
+      .select(testRelation2.output ++ Seq(rightNPAlias, rightCPAlias): _*)
+      .where(Or(rightNPFilter, rightCPFilter))
+    val joined = left.join(right, Inner, Some($"a" === $"d"))
+    val combinedNPAlias =
+      Alias(And(leftNPFilter, rightNPFilter), "propagatedFilter_4")()
+    val combinedNPFilter = combinedNPAlias.toAttribute
+    val combinedCPAlias =
+      Alias(And(leftCPFilter, rightCPFilter), "propagatedFilter_5")()
+    val combinedCPFilter = combinedCPAlias.toAttribute
+    val mergedSubquery = joined
+      .select(joined.output ++ Seq(combinedNPAlias, combinedCPAlias): _*)
+      .groupBy()(
+        sum($"a", Some(combinedCPFilter)).as("sum_a"),
+        max($"a", Some(combinedNPFilter)).as("max_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a"
+      )).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(
+        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
     }
   }
 
@@ -1942,6 +2272,21 @@ class MergeSubplansSuite extends PlanTest {
         .groupBy()(sum($"a").as("sum_a")))
     val subquery2 = ScalarSubquery(
       testRelation.where($"a" > 1).join(testRelation2, RightOuter, Some($"a" === $"d"))
+        .groupBy()(max($"a").as("max_a")))
+    val originalQuery = testRelation.select(subquery1, subquery2)
+
+    withSQLConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), originalQuery.analyze)
+    }
+  }
+
+  test("SPARK-59897: Do not merge filters on both children of a LeftOuter join") {
+    val subquery1 = ScalarSubquery(
+      testRelation.join(testRelation2, LeftOuter, Some($"a" === $"d"))
+        .groupBy()(sum($"a").as("sum_a")))
+    val subquery2 = ScalarSubquery(
+      testRelation.where($"a" > 1).join(testRelation2.where($"d" > 1), LeftOuter,
+        Some($"a" === $"d"))
         .groupBy()(max($"a").as("max_a")))
     val originalQuery = testRelation.select(subquery1, subquery2)
 
@@ -2140,8 +2485,10 @@ class MergeSubplansSuite extends PlanTest {
       DataSourceV2Relation(table, fullOutput, None, None, CaseInsensitiveStringMap.empty())
     val output = cols.map(c => fullOutput.find(_.name == c).get)
     val scan = TestV2Scan(StructType(output.map(a => StructField(a.name, a.dataType, a.nullable))))
-    // These stand in for a plain scan produced by the column-pruning path, which is mergeable.
-    DataSourceV2ScanRelation(relation, scan, output, mergeableScan = true)
+    // These stand in for a plain scan produced by the column-pruning path, which is mergeable and
+    // has only row-wise pushdowns.
+    DataSourceV2ScanRelation(relation, scan, output, mergeableScan = true,
+      onlyRowWisePushdowns = true)
   }
 
   /** A `DataSourceV2ScanRelation` over [[v2Table]] projecting only the given columns. */
@@ -2167,7 +2514,8 @@ class MergeSubplansSuite extends PlanTest {
     builder.asInstanceOf[SupportsPushDownRequiredColumns].pruneColumns(
       StructType(output.map(a => StructField(a.name, a.dataType, a.nullable))))
     V2ScanPartitioningAndOrdering(
-      DataSourceV2ScanRelation(relation, builder.build(), output, mergeableScan = true))
+      DataSourceV2ScanRelation(relation, builder.build(), output, mergeableScan = true,
+        onlyRowWisePushdowns = true))
       .asInstanceOf[DataSourceV2ScanRelation]
   }
 
@@ -2237,6 +2585,38 @@ class MergeSubplansSuite extends PlanTest {
     comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
   }
 
+  test("merged DSv2 scans receive subquery context for main-query aggregates") {
+    val scanContexts = ArrayBuffer.empty[Boolean]
+    val table = new TestV2Table(StructType(Seq(
+      StructField("a", IntegerType), StructField("b", IntegerType)))) {
+      override def newScanBuilder(
+          context: ScanContext,
+          options: CaseInsensitiveStringMap): ScanBuilder = {
+        scanContexts += context.isInSubquery()
+        super.newScanBuilder(options)
+      }
+    }
+
+    def aggregate(column: String): LogicalPlan = {
+      val relation = DataSourceV2Relation.create(table, None, None)
+      val attribute = relation.output.find(_.name == column).get
+      val pushed = V2ScanRelationPushDown(Project(Seq(attribute), relation))
+      pushed.groupBy()(sum(attribute).as(s"sum_$column"))
+    }
+
+    val originalQuery = aggregate("a").join(aggregate("b")).analyze
+    assert(scanContexts.toSeq == Seq(false, false))
+    scanContexts.clear()
+
+    // Merging moves these aggregates into scalar subqueries and rebuilds their shared scan.
+    val optimized = Optimize.execute(originalQuery)
+    assert(optimized.isInstanceOf[WithCTE])
+    val scans = v2Scans(optimized)
+    assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+    assert(scans.head.output.map(_.name).toSet == Set("a", "b"))
+    assert(scanContexts.nonEmpty && scanContexts.forall(identity))
+  }
+
   gridTest("SPARK-58892: inferred filters survive rebuilding a merged scan")(
       Seq(false, true)) { estimateInferred =>
     val table = new TestInferredFilterTable(estimateInferred)
@@ -2253,6 +2633,8 @@ class MergeSubplansSuite extends PlanTest {
     val optimized = Optimize.execute(originalQuery)
     val scans = v2Scans(optimized)
     assert(scans.size == 1, s"expected three scans to merge:\n$optimized")
+    assert(!table.offeredFilters.exists(_.exists(_.isInstanceOf[InferredFilter])),
+      "connector callbacks must receive the predicate inside each inferred marker")
     val scan = scans.head
     assert(scan.output.map(_.name).toSet == Set("id", "value", "a", "b", "c"))
     val id = scan.output.find(_.name == "id").get
@@ -2260,7 +2642,7 @@ class MergeSubplansSuite extends PlanTest {
     // The deferred rebuild can offer the same predicate as both strict and best-effort pruning.
     assert(ExpressionSet(scan.pushedFilters) == ExpressionSet(Seq(id > 0)))
     assert(scan.inferredFilters.size == 1 &&
-      scan.inferredFilters.head.semanticEquals(value < 0))
+      scan.inferredFilters.head.child.semanticEquals(value < 0))
     assert(scan.scan.asInstanceOf[TestInferredFilterScan].estimateInferred == estimateInferred)
     assert(optimized.resolved)
     assert(optimized.collectWithSubqueries {
@@ -2295,7 +2677,7 @@ class MergeSubplansSuite extends PlanTest {
         val scan = scans.head
         val value = scan.output.find(_.name == "value").get
         assert(scan.inferredFilters.size == 1 &&
-          scan.inferredFilters.head.semanticEquals(value < 0))
+          scan.inferredFilters.head.child.semanticEquals(value < 0))
         val propagated = optimized.collectWithSubqueries {
           case project: Project => project.projectList.collect {
             case alias: Alias if alias.name.startsWith("propagatedFilter_") => alias.child
@@ -2318,6 +2700,115 @@ class MergeSubplansSuite extends PlanTest {
         }.isEmpty)
       }
     }
+  }
+
+  /** Sums `column` over a scan of `table` that was passed `id > lower` and `id < upper`. */
+  private def conjunctionSubquery(
+      table: TestConjunctionReturningTable,
+      column: String,
+      lower: Int,
+      upper: Int): ScalarSubquery = {
+    val relation = DataSourceV2Relation.create(table, None, None)
+    val id = relation.output.find(_.name == "id").get
+    val attr = relation.output.find(_.name == column).get
+    val pushed = V2ScanRelationPushDown(
+      Project(Seq(id, attr), Filter(And(id > lower, id < upper), relation)))
+    ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+  }
+
+  test("merge scans of a source that returns its filters as one conjunction") {
+    val table = new TestConjunctionReturningTable
+    val subqueries = Seq("a", "b").map(conjunctionSubquery(table, _, 0, 9))
+    // The source evaluates neither filter, so neither is a strict filter of its scan.
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val scans = v2Scans(optimized)
+    assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+    val scan = scans.head
+    assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+    assert(scan.pushedFilters.isEmpty)
+    // The merged plan still evaluates the returned conjunction above the scan.
+    val id = scan.output.find(_.name == "id").get
+    val conditions = optimized.collectWithSubqueries {
+      case Filter(condition, _: DataSourceV2ScanRelation) => condition
+    }
+    assert(conditions.nonEmpty && conditions.forall { condition =>
+      ExpressionSet(splitConjunctivePredicates(condition)) ==
+        ExpressionSet(Seq(id > 0, id < 9))
+    }, s"expected the filters above the merged scan:\n$optimized")
+  }
+
+  test("merge scans of a source that returns different filters as one conjunction each") {
+    // The source evaluates no filter, so the scans have no strict filter and differ only in the
+    // filters that Spark evaluates above them. They merge as other such scans do.
+    withSQLConf(
+        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      val table = new TestConjunctionReturningTable
+      val subqueries =
+        Seq(conjunctionSubquery(table, "a", 0, 9), conjunctionSubquery(table, "b", 2, 5))
+      val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+      val scans = v2Scans(optimized)
+      assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+      val scan = scans.head
+      assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+      assert(scan.pushedFilters.isEmpty)
+      // The merged plan evaluates each returned conjunction for the aggregate of its subquery.
+      val id = scan.output.find(_.name == "id").get
+      val propagated = optimized.collectWithSubqueries {
+        case project: Project => project.projectList.collect {
+          case alias: Alias if alias.name.startsWith("propagatedFilter_") =>
+            alias.exprId -> ExpressionSet(splitConjunctivePredicates(alias.child))
+        }
+      }.flatten.toMap
+      val aggregates = optimized.collectWithSubqueries {
+        case aggregate: Aggregate => aggregate.aggregateExpressions.flatMap(_.collect {
+          case expression: AggregateExpression => expression
+        })
+      }.flatten
+      // The conjunction that filters the aggregate over each column.
+      val filters = aggregates.map { aggregate =>
+        val conjunction = aggregate.filter.collect {
+          case filter: Attribute => propagated.get(filter.exprId)
+        }.flatten
+        aggregate.aggregateFunction.references.head.name -> conjunction
+      }.toMap
+      assert(filters == Map(
+        "a" -> Some(ExpressionSet(Seq(id > 0, id < 9))),
+        "b" -> Some(ExpressionSet(Seq(id > 2, id < 5)))),
+        s"expected each aggregate to keep the conjunction of its subquery:\n$optimized")
+    }
+  }
+
+  test("do not merge scans of a source that returns a rewritten filter") {
+    // The source evaluates the filter on id and returns the two others as one rewritten filter.
+    // Spark cannot tell which filters such a scan enforces, and takes none as fully pushed. The
+    // scans enforce different filters on id, which nothing above them evaluates, so one scan
+    // cannot replace both.
+    val table = new TestRewritingTable
+    val subqueries = Seq("a" -> 0, "b" -> 5).map { case (column, lower) =>
+      val relation = DataSourceV2Relation.create(table, None, None)
+      val id = relation.output.find(_.name == "id").get
+      val a = relation.output.find(_.name == "a").get
+      val b = relation.output.find(_.name == "b").get
+      val attr = relation.output.find(_.name == column).get
+      val pushed = V2ScanRelationPushDown(
+        Project(Seq(id, a, b), Filter(And(And(id > lower, a > 0), b > 0), relation)))
+      ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+    }
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val evaluated = v2Scans(optimized).map(_.scan).collect {
+      case scan: TestV2Scan => scan.pushed
+    }
+    assert(evaluated.sortBy(_.mkString) == Seq(Seq("(id > 0)"), Seq("(id > 5)")),
+      s"expected each scan to keep the filter that it evaluates:\n$optimized")
   }
 
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
@@ -2737,6 +3228,56 @@ class MergeSubplansSuite extends PlanTest {
       val pushed = v2Scans(optimized).head.scan.asInstanceOf[TestV2Scan].pushed.mkString
       assert(pushed.contains("a") && pushed.contains("b"),
         s"expected an OR pruning over a and b pushed to the merged scan, got: $pushed")
+    }
+  }
+
+  test("SPARK-60304: DSv2 symmetric merge keeps the cpFilter from below a dropped tagged Filter") {
+    // The DSv2 counterpart of "`(np, cp: Filter)` dropping a tagged cp Filter keeps the cpFilter
+    // from below it", under the DSv2-specific config only. sub1 and sub2 read different columns,
+    // so their scans go through a DSv2 merge below the shared `a > 0` Filter, which lets the DSv2
+    // exemption merge their outer Filters into a tagged Filter (`OR(pf_0=fb, pf_1=fa)`). sub3 has
+    // no Filter and its scan merges too, so dropping the tagged Filter has to pass
+    // `pf_2 = (a > 0)` up to cp's aggregates.
+    val t = new TestV2Table(StructType(Seq(StructField("a", IntegerType),
+      StructField("fa", BooleanType), StructField("fb", BooleanType))))
+    val sub1 = ScalarSubquery(v2ScanReadingOn(t, Seq("a", "fa"))
+      .where($"a" > 0).where($"fa").groupBy()(sum($"a").as("sum_a")))
+    val sub2 = ScalarSubquery(v2ScanReadingOn(t, Seq("a", "fb"))
+      .where($"a" > 0).where($"fb").groupBy()(max($"a").as("max_a")))
+    val sub3 = ScalarSubquery(v2ScanReadingOn(t, Seq("a")).groupBy()(count($"a").as("count_a")))
+    val originalQuery = testRelation.select(sub1, sub2, sub3)
+
+    val mergedScan = v2ScanReadingOn(t, Seq("a", "fa", "fb"))
+    val f0Alias = Alias($"fb", "propagatedFilter_0")()
+    val f0 = f0Alias.toAttribute
+    val f1Alias = Alias($"fa", "propagatedFilter_1")()
+    val f1 = f1Alias.toAttribute
+    val f2Alias = Alias($"a" > 0, "propagatedFilter_2")()
+    val f2 = f2Alias.toAttribute
+    val mergedSubquery = mergedScan
+      .select(mergedScan.output :+ f2Alias: _*)
+      .select(mergedScan.output ++ Seq(f0Alias, f1Alias, f2): _*)
+      .groupBy()(
+        sum($"a", Some(And(f2, f1))).as("sum_a"),
+        max($"a", Some(And(f2, f0))).as("max_a"),
+        count($"a").as("count_a"))
+      .select(CreateNamedStruct(Seq(
+        Literal("sum_a"), $"sum_a",
+        Literal("max_a"), $"max_a",
+        Literal("count_a"), $"count_a")).as("mergedValue"))
+    val analyzedMergedSubquery = mergedSubquery.analyze
+    val correctAnswer = WithCTE(
+      testRelation.select(
+        extractorExpression(0, analyzedMergedSubquery.output, 0),
+        extractorExpression(0, analyzedMergedSubquery.output, 1),
+        extractorExpression(0, analyzedMergedSubquery.output, 2)),
+      Seq(definitionNode(analyzedMergedSubquery, 0)))
+
+    withSQLConf(
+        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.MERGE_SUBPLANS_DSV2_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer.analyze)
     }
   }
 
@@ -3442,6 +3983,8 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
   extends TestV2Table(StructType(Seq("id", "value", "a", "b", "c")
     .map(StructField(_, IntegerType)))) {
 
+  val offeredFilters: ArrayBuffer[Expression] = ArrayBuffer.empty
+
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
       private var requiredSchema = schema()
@@ -3450,6 +3993,7 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
       override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
 
       override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        offeredFilters ++= filters
         val (strict, residual) = filters.partition { filter =>
           filter.references.nonEmpty && filter.references.forall(_.name == "id")
         }
@@ -3459,9 +4003,10 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
 
       override def pushedFilters: Array[Predicate] = Array.empty
 
-      override def inferredFilters: Seq[Expression] = fullyPushed.collect {
-        case GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
-          LessThan(AttributeReference("value", IntegerType)(), Literal(-n))
+      override def inferredFilters: Seq[InferredFilter] = fullyPushed.collect {
+        case original @ GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
+          InferredFilter(LessThan(AttributeReference("value", IntegerType)(), Literal(-n)),
+            Seq(original))
       }
 
       override def build(): Scan = TestInferredFilterScan(requiredSchema, estimateInferred)
@@ -3480,6 +4025,52 @@ private case class TestInferredFilterScan(schema: StructType, estimateInferred: 
   override def reflectsFullyPushedDownFilters(): Boolean = false
 
   override def useInferredFilterEstimation(): Boolean = estimateInferred
+}
+
+/** Evaluates no filter, and returns the filters that it is passed as one conjunction. */
+private class TestConjunctionReturningTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] =
+        filters.reduceOption(And).toSeq
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema)
+    }
+}
+
+/**
+ * Evaluates the filters on `id`, and returns the other filters that it is passed as one filter
+ * that is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the
+ * filters `f1` and `f2`. The scan records the filters that it evaluates.
+ */
+private class TestRewritingTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+      private var evaluated = Seq.empty[Expression]
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        val (onId, others) = filters.partition(_.references.forall(_.name == "id"))
+        evaluated = onId
+        others.map[Expression](Not(_)).reduceOption(Or(_, _)).map(Not(_)).toSeq
+      }
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema, evaluated.map(_.sql))
+    }
 }
 
 /**

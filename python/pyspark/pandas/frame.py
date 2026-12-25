@@ -58,16 +58,18 @@ import pandas as pd
 from pandas.api.types import (
     is_bool_dtype,
     is_dict_like,
+    is_float_dtype,
+    is_integer_dtype,
     is_list_like,
     is_scalar,
 )
-from pandas.tseries.frequencies import DateOffset, to_offset  # type: ignore[attr-defined]
+from pandas.tseries.frequencies import to_offset
+from pandas.tseries.offsets import DateOffset
 
 if TYPE_CHECKING:
     from pandas.io.formats.style import Styler
 
 from pandas.core.accessor import CachedAccessor  # type: ignore[attr-defined]
-from pandas.core.dtypes.common import infer_dtype_from_object  # type: ignore[attr-defined]
 from pandas.core.dtypes.inference import is_sequence  # type: ignore[attr-defined]
 
 from pyspark import StorageLevel
@@ -123,6 +125,7 @@ from pyspark.pandas.utils import (
     column_labels_level,
     combine_frames,
     default_session,
+    infer_dtype_from_object,
     is_ansi_mode_enabled,
     is_name_like_tuple,
     is_name_like_value,
@@ -1012,10 +1015,34 @@ class DataFrame(Frame, Generic[T]):
         return self._map_series_op("rmod", other)
 
     def __floordiv__(self, other: Any) -> "DataFrame":
-        return self._map_series_op("floordiv", other)
+        return self._upcast_integer_floordiv(self._map_series_op("floordiv", other))
 
     def __rfloordiv__(self, other: Any) -> "DataFrame":
-        return self._map_series_op("rfloordiv", other)
+        return self._upcast_integer_floordiv(self._map_series_op("rfloordiv", other))
+
+    def _upcast_integer_floordiv(self, result: "DataFrame") -> "DataFrame":
+        """Upcast integer columns when pandas floor-divides the whole frame as float.
+
+        pandas keeps a column-wise integer result, but `DataFrame.floordiv` and
+        `DataFrame.rfloordiv` convert every integer column to float64 when any
+        integer column produces a non-integer quotient, such as a zero divisor.
+        """
+        upcast = False
+        integer_labels = []
+        for label in result._internal.column_labels:
+            result_dtype = result._psser_for(label).dtype
+            if is_integer_dtype(result_dtype):
+                integer_labels.append(label)
+            if label not in self._internal.column_labels:
+                continue
+            source_dtype = self._psser_for(label).dtype
+            if is_integer_dtype(source_dtype) and is_float_dtype(result_dtype):
+                upcast = True
+        if not upcast or not integer_labels:
+            return result
+        for label in integer_labels:
+            result[label] = result[label].astype("float64")
+        return result
 
     def __abs__(self) -> "DataFrame":
         return self._apply_series_op(lambda psser: abs(psser))
@@ -11762,13 +11789,14 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         # dtype: bool
         return first_series(DataFrame(internal))
 
-    # TODO(SPARK-46167): add pct, na_option parameter
     def rank(
         self,
         method: Literal["average", "min", "max", "first", "dense"] = "average",
         ascending: bool = True,
         numeric_only: bool = False,
         axis: Axis = 0,
+        na_option: Literal["keep", "top", "bottom"] = "keep",
+        pct: bool = False,
     ) -> "DataFrame":
         """
         Compute numerical data ranks (1 through n) along axis. Equal values are
@@ -11804,6 +11832,17 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             .. note:: For axis=1, pandas UDF is used which may have performance overhead
                 for very wide DataFrames (100+ columns).
 
+        na_option : {'keep', 'top', 'bottom'}, default 'keep'
+            * keep: leave NA values where they are
+            * top: smallest rank if ascending
+            * bottom: largest rank if ascending
+
+            .. versionadded:: 5.0.0
+
+        pct : bool, default False
+            Whether or not to display the returned rankings in percentile form.
+
+            .. versionadded:: 5.0.0
 
         Returns
         -------
@@ -11893,14 +11932,24 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
 
         if axis == 0:
             return psdf._apply_series_op(
-                lambda psser: psser._rank(method=method, ascending=ascending), should_resolve=True
+                lambda psser: psser._rank(
+                    method=method, ascending=ascending, na_option=na_option, pct=pct
+                ),
+                should_resolve=True,
             )
         else:
             # Fast path for small dataframes
             limit = get_option("compute.shortcut_limit")
             pdf = psdf.head(limit + 1)._to_internal_pandas()
             if len(pdf) <= limit:
-                pdf_rank = pdf.rank(method=method, ascending=ascending, axis=1, numeric_only=False)
+                pdf_rank = pdf.rank(
+                    method=method,
+                    ascending=ascending,
+                    axis=1,
+                    numeric_only=False,
+                    na_option=na_option,
+                    pct=pct,
+                )
                 return DataFrame(InternalFrame.from_pandas(pdf_rank))
 
             column_label_strings = [
@@ -11917,9 +11966,13 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             )
             def rank_axis_1(*cols: pd.Series) -> pd.DataFrame:
                 pdf_row = pd.concat(cols, axis=1, keys=column_label_strings)
-                return pdf_row.rank(method=method, ascending=ascending, axis=1).rename(
-                    columns=dict(zip(pdf_row.columns, column_label_strings))
-                )
+                return pdf_row.rank(
+                    method=method,
+                    ascending=ascending,
+                    axis=1,
+                    na_option=na_option,
+                    pct=pct,
+                ).rename(columns=dict(zip(pdf_row.columns, column_label_strings)))
 
             ranked_struct_col = rank_axis_1(*psdf._internal.data_spark_columns)
             new_data_columns = [

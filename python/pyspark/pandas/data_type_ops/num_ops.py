@@ -55,6 +55,7 @@ from pyspark.pandas.typedef.typehints import (
 from pyspark.pandas.utils import _floor_divide_func, is_ansi_mode_enabled
 from pyspark.sql import Column as PySparkColumn
 from pyspark.sql import functions as F
+from pyspark.sql.internal import InternalFunction as SF
 from pyspark.sql.types import (
     BooleanType,
     DataType,
@@ -79,6 +80,52 @@ def _non_fractional_astype(
         return _as_other_type(index_ops, dtype, spark_type)
 
 
+def _is_numpy_integer_floordiv_operand(value: Any) -> bool:
+    """Return True when value is a NumPy integer or bool operand, not an extension dtype."""
+    if isinstance(value, IndexOpsMixin):
+        if handle_dtype_as_extension_dtype(value.dtype):
+            return False
+        return is_integer_dtype(value.dtype) or is_bool_dtype(value.dtype)
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    return isinstance(value, (int, np.integer))
+
+
+def _restore_numpy_integer_floordiv(
+    result: SeriesOrIndex, left: IndexOpsLike, right: Any, reverse: bool = False
+) -> SeriesOrIndex:
+    """Keep integer floor division on a NumPy integer dtype when pandas would.
+
+    `_floor_divide_func` returns double so a zero divisor or a missing value can
+    become inf or nan. pandas keeps a NumPy integer dtype when every quotient is
+    a finite integer, which integer ufuncs such as `np.gcd` require.
+    """
+    if not (
+        is_integer_dtype(left.dtype)
+        and not handle_dtype_as_extension_dtype(left.dtype)
+        and _is_numpy_integer_floordiv_operand(right)
+    ):
+        return result
+
+    if isinstance(right, IndexOpsMixin):
+        right_sample: Any = pd.Series([1], dtype=right.dtype)
+    else:
+        right_sample = right
+    left_sample = pd.Series([1], dtype=left.dtype)
+    if reverse:
+        dtype = (right_sample // left_sample).dtype
+    else:
+        dtype = (left_sample // right_sample).dtype
+    if not is_integer_dtype(dtype) or handle_dtype_as_extension_dtype(dtype):
+        return result
+
+    scol = result.spark.column.cast("double")
+    bad = scol.isNull() | F.isnan(scol) | scol.isin(float("inf"), float("-inf"))
+    if result._internal.spark_frame.select(bad.alias("__bad")).filter("__bad").limit(1).count() > 0:
+        return result
+    return result.astype(dtype)
+
+
 def _cast_back_float(
     expr: PySparkColumn, left_dtype: Union[str, type, Dtype], right: Any
 ) -> PySparkColumn:
@@ -98,6 +145,25 @@ def _cast_back_float(
     if is_left_float and is_right_numeric:
         return expr.cast(as_spark_type(left_dtype))
     return expr
+
+
+def _python_mod(left: Any, right: Any) -> PySparkColumn:
+    """
+    Python and NumPy style modulo, whose result takes the sign of the divisor.
+
+    A zero or null divisor gives null. The internal ``pandas_mod`` function evaluates each operand
+    once, and keeps the decimal result type of ``((left % right) + right) % right``.
+    """
+
+    def to_column(operand: Any) -> PySparkColumn:
+        if isinstance(operand, PySparkColumn):
+            return operand
+        # Like the Column operators, take a NumPy scalar as the Python number it holds.
+        if isinstance(operand, np.generic):
+            operand = operand.item()
+        return F.lit(operand)
+
+    return SF.mod(to_column(left), to_column(right))
 
 
 def _is_decimal_float_mixed(left: IndexOpsLike, right: Any) -> bool:
@@ -148,16 +214,9 @@ class NumericOps(DataTypeOps):
         _sanitize_list_like(right)
         if not is_valid_operand_for_numeric_arithmetic(right):
             raise TypeError("Modulo can not be applied to given types.")
-        spark_session = left._internal.spark_frame.sparkSession
 
         def mod(left_op: PySparkColumn, right_op: Any) -> PySparkColumn:
-            if is_ansi_mode_enabled(spark_session):
-                expr = F.when(F.lit(right_op == 0), F.lit(None)).otherwise(
-                    ((left_op % right_op) + right_op) % right_op
-                )
-            else:
-                expr = ((left_op % right_op) + right_op) % right_op
-            return _cast_back_float(expr, left.dtype, right)
+            return _cast_back_float(_python_mod(left_op, right_op), left.dtype, right)
 
         new_right = transform_boolean_operand_to_numeric(right, spark_type=left.spark.data_type)
 
@@ -226,19 +285,11 @@ class NumericOps(DataTypeOps):
         _sanitize_list_like(right)
         if not isinstance(right, numbers.Number):
             raise TypeError("Modulo can not be applied to given types.")
-        spark_session = left._internal.spark_frame.sparkSession
 
         new_right = transform_boolean_operand_to_numeric(right)
 
         def safe_rmod(left_op: PySparkColumn, right_op: Any) -> PySparkColumn:
-            if is_ansi_mode_enabled(spark_session):
-                # Java-style modulo -> Python-style modulo
-                result = F.when(
-                    left_op != 0, ((F.lit(right_op) % left_op) + left_op) % left_op
-                ).otherwise(F.lit(None))
-            else:
-                result = ((right_op % left_op) + left_op) % left_op
-            return _cast_back_float(result, left.dtype, right)
+            return _cast_back_float(_python_mod(right_op, left_op), left.dtype, right)
 
         return column_op(safe_rmod)(left, new_right)
 
@@ -377,8 +428,10 @@ class IntegralOps(NumericOps):
         def floordiv(left: PySparkColumn, right: Any) -> PySparkColumn:
             return _floor_divide_func(left, F.lit(right))
 
+        original_right = right
         right = transform_boolean_operand_to_numeric(right, spark_type=left.spark.data_type)
-        return numpy_column_op(floordiv)(left, right)
+        result = numpy_column_op(floordiv)(left, right)
+        return _restore_numpy_integer_floordiv(result, left, original_right)
 
     def rtruediv(self, left: IndexOpsLike, right: Any) -> SeriesOrIndex:
         _sanitize_list_like(right)
@@ -401,8 +454,10 @@ class IntegralOps(NumericOps):
         def rfloordiv(left: PySparkColumn, right: Any) -> PySparkColumn:
             return _floor_divide_func(F.lit(right), left)
 
+        original_right = right
         right = transform_boolean_operand_to_numeric(right, spark_type=left.spark.data_type)
-        return numpy_column_op(rfloordiv)(left, right)
+        result = numpy_column_op(rfloordiv)(left, right)
+        return _restore_numpy_integer_floordiv(result, left, original_right, reverse=True)
 
     def invert(self, operand: IndexOpsLike) -> IndexOpsLike:
         return operand._with_new_scol(
